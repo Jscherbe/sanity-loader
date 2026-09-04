@@ -1,5 +1,9 @@
 # Change Log
 
+## 1.0.3
+
+- `saveAsset` | Add second argument for options and add option for "filename" to allow custom filename for saved asset. Also add check to make sure asset being requested (over http) gets correct 200 response code else throw error so we don't save things like not found pages being returned from web servers
+
 ## 1.0.2
 
 - Cache should invalidate when 
