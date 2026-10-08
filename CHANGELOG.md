@@ -1,5 +1,9 @@
 # Change Log
 
+## 1.0.5
+
+- Update default `isCacheStale` to account for deleted items in database (using count appended to timestamp of updated at). This should invalidate the local cache for the loader if the Sanity datasets have been updated since the last time it fetched or if the count of all items in the dataset has changed.
+
 ## 1.0.4
 
 - Fix mistake introduced in 1.0.3 
