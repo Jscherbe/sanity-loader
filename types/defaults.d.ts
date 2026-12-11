@@ -10,6 +10,8 @@ export namespace defaultSanityLoaderOptions {
     export let client: any;
     export let clientConfig: any;
     export let paths: {};
+    let cacheEnabled_1: boolean;
+    export { cacheEnabled_1 as cacheEnabled };
     export { isCacheStale };
     export let invalidateCachePerCall: boolean;
 }

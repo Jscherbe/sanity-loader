@@ -118,6 +118,7 @@ The `createSanityLoader` function accepts a single configuration object:
 | `paths.cache`   | `string`   | Path to the directory where cached Sanity data will be stored.                                                                                                                                                                                                       |
 | `paths.assets`| `string`   | Path on the filesystem where downloaded assets should be saved.                                                                                                                                                                                                      |
 | `paths.assetsPublic`| `string`   | The public URL path from which the saved assets will be served.                                                                                                                                                                                                      |
+| `cacheEnabled` | `boolean`  | Global kill switch for caching across all loaders. Defaults to `true`. When set to `false`, caching is completely disabled (no cache reads, writes, or staleness checks) regardless of individual loader `cacheEnabled` settings.                                      |
 | `invalidateCachePerCall` | `boolean` | Determines the cache invalidation strategy. If `false` (default), the cache staleness is checked only once on the first loader call. If `true`, it's checked on every call. See [Advanced Cache Invalidation](#advanced-cache-invalidation). |
 | `isCacheStale`| `function` | Optional `async` function to override the default cache invalidation logic. Defaults to a timestamp-based check. Its execution is controlled by `invalidateCachePerCall`. See [Advanced Cache Invalidation](#advanced-cache-invalidation) for details. |
 | `verbose`     | `boolean`  | Set to `true` to enable detailed logging. Defaults to `false`.                                                                                                                                                                                                       |
@@ -131,7 +132,7 @@ The `defineLoader` function creates a reusable, executable loader for a specific
 | `queryName`       | `string`   | The name of the `.groq` file (without extension) in your `paths.queries` directory.                     |
 | `query`           | `string`   | An inline GROQ query string. Use this if you don't want to use a separate file.                         |
 | `transform`       | `function` | An async function to process or reshape the data after it's fetched. Receives the raw result as an argument. |
-| `cacheEnabled`    | `boolean`  | Set to `true` to enable caching for this loader. Requires `queryName`. Defaults to `true`.             |
+| `cacheEnabled`    | `boolean`  | Set to `true` to enable caching for this loader (requires `queryName` and top-level `cacheEnabled` to be `true`). Defaults to `true`. |
 | `expectedVersion` | `string`   | A string (like a version number or hash) to manually bust the cache if the data structure changes.      |
 
 ## Advanced Cache Invalidation

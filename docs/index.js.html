@@ -62,21 +62,105 @@ import { loaderDefaults, defaultSanityLoaderOptions } from "./defaults.js";
 import { log } from "./logger.js";
 
 /**
- * @typedef {import('@sanity/client').SanityClient} SanityClient
- * @typedef {import('@sanity/image-url/lib/types/builder').ImageUrlBuilder} ImageUrlBuilder
+ * @typedef {import("@sanity/client").SanityClient} SanityClient
+ * @typedef {import("@sanity/client").ClientConfig} SanityClientConfig
+ * @typedef {import("@sanity/image-url/lib/types/builder").ImageUrlBuilder} ImageUrlBuilder
+ */
+
+/**
+ * @typedef {object} SanityLoaderPaths
+ * @property {string} [queries] - Path to the directory containing `.groq` query files.
+ * @property {string} [cache] - Path to the directory where cached Sanity data will be stored.
+ * @property {string} [assets] - Path on the filesystem where downloaded assets should be saved.
+ * @property {string} [assetsPublic] - The public URL path from which saved assets will be served.
+ */
+
+/**
+ * @callback IsCacheStaleFn
+ * @param {SanityClient} client - The Sanity client instance.
+ * @param {{cacheDir: string}} context - The context object.
+ * @returns {boolean|Promise&lt;boolean>} True if the cache is stale.
+ */
+
+/**
+ * @callback TransformFn
+ * @param {any} result - The raw query result from Sanity.
+ * @returns {any|Promise&lt;any>} The transformed data.
+ */
+
+/**
+ * @callback LoaderRunFn
+ * @returns {Promise&lt;any>} The fetched (and optionally transformed) data.
+ */
+
+/**
+ * @callback DefineLoaderFn
+ * @param {DefineLoaderOptions} options - The loader options.
+ * @returns {LoaderRunFn} An async function that executes the loader and returns the transformed data.
+ */
+
+/**
+ * @callback ImageUrlFn
+ * @param {object} source - The Sanity image source object.
+ * @returns {ImageUrlBuilder} The Sanity image URL builder instance.
+ */
+
+/**
+ * @callback FixPortableTextFn
+ * @param {...Array&lt;object>} fields - One or more portable text arrays to sanitize in-place.
+ * @returns {void}
+ */
+
+/**
+ * @callback SaveAssetFn
+ * @param {string} url - The URL of the asset to download.
+ * @param {SaveAssetOptions} [options] - Optional asset saving options.
+ * @returns {Promise&lt;string|null>} A promise that resolves with the public path of the saved asset.
+ */
+
+/**
+ * @typedef {object} SanityLoaderConfig
+ * @property {SanityClient} [client] - An existing, pre-configured Sanity client instance from `@sanity/client`.
+ * @property {SanityClientConfig} [clientConfig] - Configuration object to create a new Sanity client if `client` is not provided.
+ * @property {SanityLoaderPaths} paths - Paths configuration for queries, cache, and assets.
+ * @property {boolean} [cacheEnabled=true] - Global kill switch for caching across all loaders. When `false`, skips all cache reads, writes, and staleness checks.
+ * @property {IsCacheStaleFn} [isCacheStale] - Optional function to override the default cache invalidation logic.
+ * @property {boolean} [invalidateCachePerCall=false] - If `false`, cache staleness is checked once on the first loader call. If `true`, it is checked on every call.
+ * @property {boolean} [verbose=false] - Set to `true` to enable detailed logging.
+ */
+
+/**
+ * @typedef {object} DefineLoaderOptions
+ * @property {string} [queryName] - The name of the `.groq` file (without extension) in `paths.queries`. Required when caching is enabled.
+ * @property {string} [query] - An inline GROQ query string. Use this instead of a `.groq` file.
+ * @property {TransformFn} [transform] - Function to process or reshape the data after it is fetched.
+ * @property {boolean} [cacheEnabled=true] - Enable caching for this loader (requires `queryName` and top-level `cacheEnabled` to be `true`).
+ * @property {string} [expectedVersion] - Version string to manually bust the cache if the data structure changes.
+ */
+
+/**
+ * @typedef {object} SaveAssetOptions
+ * @property {string} [filename] - Custom filename to save the asset as.
+ */
+
+/**
+ * @typedef {object} SanityLoaderUtils
+ * @property {FixPortableTextFn} fixPortableText - Sanitizes portable text arrays by removing invalid blocks in-place.
+ * @property {SaveAssetFn} saveAsset - Downloads a remote asset locally and returns its public path.
  */
 
 /**
  * @typedef {object} SanityLoader
  * @property {SanityClient} client - The configured Sanity client instance.
- * @property {(options: object) => () => Promise&lt;any>} defineLoader - Defines a data loader for a specific query.
- * @property {(source: object) => ImageUrlBuilder} imageUrl - The Sanity image URL builder instance.
- * @property {{ fixPortableText: (...fields: Array&lt;object>[]) => void, saveAsset: (url: string) => Promise&lt;string | null> }} utils - Utility functions.
+ * @property {DefineLoaderFn} defineLoader - Defines a data loader for a specific query.
+ * @property {ImageUrlFn} imageUrl - The Sanity image URL builder instance.
+ * @property {SanityLoaderUtils} utils - Utility functions.
+ * @property {SanityLoaderConfig} config - The resolved configuration object.
  */
 
 /**
  * Creates the main Sanity Loader instance.
- * @param {object} config - The configuration object.
+ * @param {SanityLoaderConfig} config - The configuration object.
  * @returns {SanityLoader} The Sanity Loader instance.
  */
 export function createSanityLoader(config) {
@@ -87,6 +171,7 @@ export function createSanityLoader(config) {
     clientConfig, 
     paths: pathConfig, 
     verbose,
+    cacheEnabled: globalCacheEnabled,
     invalidateCachePerCall
   } = settings;
 
@@ -221,9 +306,8 @@ export function createSanityLoader(config) {
   /**
    * Downloads an asset from a URL, saves it locally, and returns the public path.
    * @param {string} url - The URL of the asset to download.
+   * @param {SaveAssetOptions} [options] - Optional asset saving options.
    * @returns {Promise&lt;string|null>} A promise that resolves with the public path of the saved asset.
-   * @returns {Object} Options
-   * @returns {String} Options.filename Custom filename to save the assets as
    */
   async function saveAsset(url, options = {}) {
     if (!url) return null;
@@ -264,12 +348,13 @@ export function createSanityLoader(config) {
 
   /**
    * Defines a loader for a specific query, handling caching, fetching, and transformation.
-   * @param {object} options - The loader options.
-   * @returns {() => Promise&lt;any>} An async function that executes the loader and returns the transformed data.
+   * @param {DefineLoaderOptions} options - The loader options.
+   * @returns {LoaderRunFn} An async function that executes the loader and returns the transformed data.
    */
   function defineLoader(options) {
     const loaderConfig = { ...loaderDefaults, ...options };
-    const { query, queryName, transform, cacheEnabled, expectedVersion } = loaderConfig;
+    const { query, queryName, transform, cacheEnabled: loaderCacheEnabled, expectedVersion } = loaderConfig;
+    const cacheEnabled = Boolean(globalCacheEnabled &amp;&amp; loaderCacheEnabled);
 
     return async function run() {
       try {
@@ -339,7 +424,7 @@ export function createSanityLoader(config) {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Fri Sep 04 2026 10:13:43 GMT-0400 (Eastern Daylight Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Fri Dec 11 2026 17:22:26 GMT-0500 (Eastern Standard Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

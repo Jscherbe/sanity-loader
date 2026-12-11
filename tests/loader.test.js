@@ -245,4 +245,29 @@ describe("Cache Invalidation Strategy", () => {
     expect(mockIsCacheStale).toHaveBeenCalledTimes(2);
   });
 
+  it("should disable caching globally when top-level cacheEnabled is false", async () => {
+    const mockIsCacheStale = vi.fn().mockResolvedValue(false);
+    const sanityClient = createSanityClient();
+    const uncachedLoader = createSanityLoader({
+      client: sanityClient,
+      paths: paths,
+      cacheEnabled: false,
+      isCacheStale: mockIsCacheStale,
+    });
+
+    const fetchPosts = uncachedLoader.defineLoader({
+      queryName: queryName,
+      cacheEnabled: true, // Should be overridden by top-level kill switch
+    });
+
+    const posts = await fetchPosts();
+
+    expect(posts).toBeInstanceOf(Array);
+    expect(posts.length).toBeGreaterThan(0);
+    expect(mockIsCacheStale).not.toHaveBeenCalled();
+
+    const cacheFileStat = await fs.stat(cacheFile).catch(() => null);
+    expect(cacheFileStat).toBeNull();
+  });
+
 });

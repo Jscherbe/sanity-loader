@@ -1,5 +1,9 @@
 # Change Log
 
+## 1.0.6
+
+- Add options `cacheEnabled` on top level global kill switch for cache `createSanityLoader({ cacheEnabled: false }), defaults to true and will override individual settings in specific loaders
+
 ## 1.0.5
 
 - Update default `isCacheStale` to account for deleted items in database (using count appended to timestamp of updated at). This should invalidate the local cache for the loader if the Sanity datasets have been updated since the last time it fetched or if the count of all items in the dataset has changed.
