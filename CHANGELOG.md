@@ -1,5 +1,12 @@
 # Change Log
 
+## 1.0.7
+
+- Add `utils.clearAssets(options)` and configurable `clearAssetsOnStart` (`false` by default) and `preserveAssetFiles` (`[".gitkeep"]` by default) options to prevent stale downloaded assets from accumulating in `paths.assets` while keeping specified files intact and avoiding clearing assets when Sanity is unreachable/offline.
+- Update `utils.saveAsset(url, options)` to add an `overwrite` option (defaulting to `!cacheEnabled`) so stale local files with the same filename are refreshed when caching is disabled, while deduplicating concurrent and repeated same-run downloads of the same URL to prevent file corruption and redundant requests.
+- Harden `utils.saveAsset()` downloads using `fetch` and atomic temporary-file writes (`pipeline` + `fs.move`) so non-200 HTTP responses or mid-stream failures no longer leave 0-byte or partial files on disk and HTTP redirects are followed.
+- Add `utils.getSavedAssets()` to return public paths of assets saved or reused during the current run (reset on `clearAssets()`).
+
 ## 1.0.6
 
 - Add options `cacheEnabled` on top level global kill switch for cache `createSanityLoader({ cacheEnabled: false }), defaults to true and will override individual settings in specific loaders

@@ -118,9 +118,11 @@ The `createSanityLoader` function accepts a single configuration object:
 | `paths.cache`   | `string`   | Path to the directory where cached Sanity data will be stored.                                                                                                                                                                                                       |
 | `paths.assets`| `string`   | Path on the filesystem where downloaded assets should be saved.                                                                                                                                                                                                      |
 | `paths.assetsPublic`| `string`   | The public URL path from which the saved assets will be served.                                                                                                                                                                                                      |
-| `cacheEnabled` | `boolean`  | Global kill switch for caching across all loaders. Defaults to `true`. When set to `false`, caching is completely disabled (no cache reads, writes, or staleness checks) regardless of individual loader `cacheEnabled` settings.                                      |
+| `cacheEnabled` | `boolean`  | Global kill switch for caching across all loaders. Defaults to `true`. When set to `false`, caching is completely disabled (no cache reads, writes, or staleness checks) regardless of individual loader `cacheEnabled` settings, and `utils.saveAsset()` overwrites pre-existing files on disk by default. |
 | `invalidateCachePerCall` | `boolean` | Determines the cache invalidation strategy. If `false` (default), the cache staleness is checked only once on the first loader call. If `true`, it's checked on every call. See [Advanced Cache Invalidation](#advanced-cache-invalidation). |
 | `isCacheStale`| `function` | Optional `async` function to override the default cache invalidation logic. Defaults to a timestamp-based check. Its execution is controlled by `invalidateCachePerCall`. See [Advanced Cache Invalidation](#advanced-cache-invalidation) for details. |
+| `clearAssetsOnStart` | `boolean` | If `true`, clears `paths.assets` once per loader instance (after Sanity responds and before running transforms), preserving entries listed in `preserveAssetFiles`. Defaults to `false`. |
+| `preserveAssetFiles` | `Array<string>` | Filenames/entries in `paths.assets` to preserve when clearing assets via `clearAssetsOnStart` or `utils.clearAssets()`. Defaults to `[".gitkeep"]`. |
 | `verbose`     | `boolean`  | Set to `true` to enable detailed logging. Defaults to `false`.                                                                                                                                                                                                       |
 
 ## Creating Loaders (`defineLoader`)
@@ -224,6 +226,30 @@ const aboutPage = await getPage();
 console.log(aboutPage.mainImage.localUrl); // -> /assets/sanity/image-....jpg
 ```
 
+### Asset Management & Cleanup
+
+To avoid stale downloaded assets accumulating in `paths.assets` across production builds (while keeping local assets intact if Sanity is unreachable/offline), you can enable `clearAssetsOnStart` and customize `preserveAssetFiles`:
+
+```javascript
+const isDev = process.env.NODE_ENV === "development";
+
+const sanityLoader = createSanityLoader({
+  client: sanityClient,
+  paths: {
+    queries: "./src/sanity/queries",
+    cache: "./src/sanity/cache",
+    assets: "./public/assets/sanity",
+    assetsPublic: "/assets/sanity"
+  },
+  cacheEnabled: isDev,
+  clearAssetsOnStart: !isDev,
+  preserveAssetFiles: [ ".gitkeep", "README.md" ]
+});
+```
+
+- When `clearAssetsOnStart: true`, `paths.assets` is cleared **once** per loader instance after Sanity responds and before `transform()` runs, so concurrent loaders wait on the same cleanup and offline/DNS failures will not wipe local files.
+- `utils.saveAsset(url, { filename, overwrite })` respects `cacheEnabled`: when `cacheEnabled: true`, existing files are reused unless `overwrite: true` is passed; when `cacheEnabled: false`, pre-existing files are re-downloaded by default (while deduplicating concurrent/repeated downloads of the same URL within the same run) unless `overwrite: false` is passed.
+
 ## API Reference
 
 The `createSanityLoader` function returns an API object that you can use in your scripts.
@@ -232,7 +258,9 @@ The `createSanityLoader` function returns an API object that you can use in your
 *   `loader.defineLoader(options)`: The loader factory function described above.
 *   `loader.imageUrl(source)`: An instance of the `@sanity/image-url` builder, ready to use.
 *   `loader.utils.fixPortableText(...fields)`: A utility to sanitize portable text arrays by removing invalid blocks in-place.
-*   `loader.utils.saveAsset(url)`: A utility to download an asset from a URL, save it to your `paths.assets` directory, and return its public path. It avoids re-downloading if the file already exists.
+*   `loader.utils.saveAsset(url, options)`: Downloads an asset from a URL, saves it atomically to `paths.assets`, and returns its public path. Accepts `{ filename, overwrite }` where `overwrite` defaults to `!cacheEnabled`.
+*   `loader.utils.clearAssets(options)`: Clears files from `paths.assets` while preserving configured entries. Accepts `{ preserve }` (defaults to `preserveAssetFiles` from loader config, which defaults to `[".gitkeep"]`) and returns the number of removed entries.
+*   `loader.utils.getSavedAssets()`: Returns an array of public paths for assets saved or reused during the current run (resets when `clearAssets()` is called).
 *   `loader.config`: The fully resolved configuration object used by the loader instance.
 
 ## License
