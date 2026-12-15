@@ -53,8 +53,9 @@
  */
 
 import fs from "fs-extra";
-import https from "https";
 import path from "path";
+import { Readable } from "stream";
+import { pipeline } from "stream/promises";
 import { createClient } from "@sanity/client";
 import createImageUrl from "@sanity/image-url";
 import { fixPortableText } from "./utils.js";
@@ -119,13 +120,26 @@ import { log } from "./logger.js";
  */
 
 /**
+ * @callback ClearAssetsFn
+ * @param {ClearAssetsOptions} [options] - Optional asset clearing options.
+ * @returns {Promise&lt;number>} A promise that resolves with the number of removed entries.
+ */
+
+/**
+ * @callback GetSavedAssetsFn
+ * @returns {Array&lt;string>} An array of public paths for assets saved or reused during the current run.
+ */
+
+/**
  * @typedef {object} SanityLoaderConfig
  * @property {SanityClient} [client] - An existing, pre-configured Sanity client instance from `@sanity/client`.
  * @property {SanityClientConfig} [clientConfig] - Configuration object to create a new Sanity client if `client` is not provided.
  * @property {SanityLoaderPaths} paths - Paths configuration for queries, cache, and assets.
- * @property {boolean} [cacheEnabled=true] - Global kill switch for caching across all loaders. When `false`, skips all cache reads, writes, and staleness checks.
+ * @property {boolean} [cacheEnabled=true] - Global kill switch for caching across all loaders. When `false`, skips all cache reads, writes, and staleness checks, and causes `saveAsset()` to overwrite pre-existing files by default.
  * @property {IsCacheStaleFn} [isCacheStale] - Optional function to override the default cache invalidation logic.
  * @property {boolean} [invalidateCachePerCall=false] - If `false`, cache staleness is checked once on the first loader call. If `true`, it is checked on every call.
+ * @property {boolean} [clearAssetsOnStart=false] - If `true`, clears `paths.assets` once per loader instance (after Sanity responds and before transforming data), preserving entries in `preserveAssetFiles`.
+ * @property {Array&lt;string>} [preserveAssetFiles] - Filenames/entries in `paths.assets` to keep when clearing assets. Defaults to `[".gitkeep"]`.
  * @property {boolean} [verbose=false] - Set to `true` to enable detailed logging.
  */
 
@@ -141,12 +155,20 @@ import { log } from "./logger.js";
 /**
  * @typedef {object} SaveAssetOptions
  * @property {string} [filename] - Custom filename to save the asset as.
+ * @property {boolean} [overwrite] - Force re-downloading even if the file already exists. Defaults to `!cacheEnabled`.
+ */
+
+/**
+ * @typedef {object} ClearAssetsOptions
+ * @property {Array&lt;string>} [preserve] - Filenames/entries to keep when clearing `paths.assets`. Defaults to `preserveAssetFiles` from loader config.
  */
 
 /**
  * @typedef {object} SanityLoaderUtils
  * @property {FixPortableTextFn} fixPortableText - Sanitizes portable text arrays by removing invalid blocks in-place.
  * @property {SaveAssetFn} saveAsset - Downloads a remote asset locally and returns its public path.
+ * @property {ClearAssetsFn} clearAssets - Clears downloaded files from `paths.assets` while preserving configured entries.
+ * @property {GetSavedAssetsFn} getSavedAssets - Returns public paths of assets saved or reused during the current run.
  */
 
 /**
@@ -166,14 +188,19 @@ import { log } from "./logger.js";
 export function createSanityLoader(config) {
   const settings = { ...defaultSanityLoaderOptions, ...config };
 
-  const { 
-    client: clientInstance, 
-    clientConfig, 
-    paths: pathConfig, 
+  const {
+    client: clientInstance,
+    clientConfig,
+    paths: pathConfig,
     verbose,
     cacheEnabled: globalCacheEnabled,
-    invalidateCachePerCall
+    invalidateCachePerCall,
+    clearAssetsOnStart
   } = settings;
+
+  const preserveAssetFiles = Array.isArray(settings.preserveAssetFiles)
+    ? settings.preserveAssetFiles
+    : defaultSanityLoaderOptions.preserveAssetFiles;
 
   const isCacheStaleFn = settings.isCacheStale || defaultSanityLoaderOptions.isCacheStale;
 
@@ -188,6 +215,10 @@ export function createSanityLoader(config) {
 
   let onStartStaleState = null; // null | boolean
   let onStartCheckPromise = null;
+  let clearAssetsPromise = null;
+  const savedAssets = new Set();
+  const downloadedInRun = new Map();
+  const pendingDownloads = new Map();
 
   async function getStaleState() {
     if (invalidateCachePerCall) {
@@ -304,6 +335,61 @@ export function createSanityLoader(config) {
   }
 
   /**
+   * Clears downloaded files from `paths.assets` while preserving specified entries.
+   * @param {ClearAssetsOptions} [options] - Optional asset clearing options.
+   * @returns {Promise&lt;number>} Number of removed entries.
+   */
+  async function clearAssets({ preserve = preserveAssetFiles } = {}) {
+    savedAssets.clear();
+    downloadedInRun.clear();
+
+    if (!pathConfig.assets || !(await fs.pathExists(pathConfig.assets))) {
+      return 0;
+    }
+
+    const preserveSet = new Set(preserve);
+    const entries = await fs.readdir(pathConfig.assets);
+    const toRemove = entries.filter(entry => !preserveSet.has(entry));
+
+    await Promise.all(
+      toRemove.map(entry => fs.remove(path.join(pathConfig.assets, entry)))
+    );
+
+    if (verbose) {
+      log.log(`Cleared ${ toRemove.length } entries from ${ pathConfig.assets }`);
+    }
+
+    return toRemove.length;
+  }
+
+  /**
+   * Ensures `paths.assets` is cleared once per loader instance when `clearAssetsOnStart` is enabled.
+   * @returns {Promise&lt;number>} Number of removed entries.
+   */
+  function ensureAssetsCleared() {
+    if (!clearAssetsOnStart) {
+      return Promise.resolve(0);
+    }
+
+    if (!clearAssetsPromise) {
+      clearAssetsPromise = clearAssets().catch((err) => {
+        clearAssetsPromise = null;
+        throw err;
+      });
+    }
+
+    return clearAssetsPromise;
+  }
+
+  /**
+   * Returns public paths of assets saved or reused during the current run.
+   * @returns {Array&lt;string>} Array of public asset paths.
+   */
+  function getSavedAssets() {
+    return Array.from(savedAssets);
+  }
+
+  /**
    * Downloads an asset from a URL, saves it locally, and returns the public path.
    * @param {string} url - The URL of the asset to download.
    * @param {SaveAssetOptions} [options] - Optional asset saving options.
@@ -312,38 +398,100 @@ export function createSanityLoader(config) {
   async function saveAsset(url, options = {}) {
     if (!url) return null;
 
-    await fs.ensureDir(pathConfig.assets);
+    if (!pathConfig.assets) {
+      throw new Error("saveAsset: `paths.assets` must be configured.");
+    }
 
-    const { 
-      filename = path.basename(new URL(url).pathname)
+    await ensureAssetsCleared();
+
+    const hasExplicitOverwrite = typeof options.overwrite === "boolean";
+    const {
+      filename = path.basename(new URL(url).pathname),
+      overwrite = !globalCacheEnabled
     } = options;
     const localPath = path.join(pathConfig.assets, filename);
     const publicPath = `${ pathConfig.assetsPublic }/${ filename }`;
 
-    if (await fs.pathExists(localPath)) {
-      return publicPath;
+    // Deduplicate concurrent downloads for the same target path and URL
+    // unless caller explicitly forces an overwrite.
+    const inflight = pendingDownloads.get(localPath);
+    if (inflight &amp;&amp; inflight.url === url &amp;&amp; !(hasExplicitOverwrite &amp;&amp; overwrite)) {
+      return inflight.promise;
     }
 
-    return new Promise((resolve, reject) => {
-      const file = fs.createWriteStream(localPath);
-      https.get(url, (response) => {
-        // Check response was successful (so we don't save a html page not found for an image/etc)
-        if (response.statusCode !== 200) {
-          reject(new Error(`Failed to download ${ filename }: HTTP Status ${ response.statusCode }`));
-          return; // Stop execution
-        }
-        response.pipe(file);
-        file.on("finish", () => {
-          file.close();
-          if (verbose) log.log(`Downloaded ${ filename }`);
-          resolve(publicPath);
-        });
-      }).on("error", (err) => {
-        fs.unlink(localPath, () => reject(err));
+    if (!overwrite) {
+      if (inflight) {
+        await inflight.promise.catch(() => {});
+      }
+      if (await fs.pathExists(localPath)) {
+        savedAssets.add(publicPath);
+        return publicPath;
+      }
+    } else if (!hasExplicitOverwrite) {
+      // When overwriting by default (cacheEnabled: false), avoid re-downloading
+      // the same URL to the same path multiple times within a single run.
+      if (downloadedInRun.get(localPath) === url &amp;&amp; (await fs.pathExists(localPath))) {
+        savedAssets.add(publicPath);
+        return publicPath;
+      }
+    }
+
+    // Re-check in-flight downloads after async existence checks to prevent duplicate writes.
+    const currentInflight = pendingDownloads.get(localPath);
+    if (currentInflight &amp;&amp; currentInflight.url === url &amp;&amp; !(hasExplicitOverwrite &amp;&amp; overwrite)) {
+      return currentInflight.promise;
+    }
+
+    const previous = currentInflight;
+    const downloadPromise = (async () => {
+      if (previous) {
+        await previous.promise.catch(() => {});
+      }
+
+      let response;
+      try {
+        response = await globalThis.fetch(url);
+      } catch (err) {
         log.error(`Error downloading ${ filename }: ${ err.message }`);
-        reject(err);
-      });
-    });
+        throw err;
+      }
+
+      // Check response was successful (so we don't save a html page not found for an image/etc)
+      if (response.status !== 200 || !response.body) {
+        if (response.body) {
+          await response.body.cancel().catch(() => {});
+        }
+        throw new Error(`Failed to download ${ filename }: HTTP Status ${ response.status }`);
+      }
+
+      await fs.ensureDir(path.dirname(localPath));
+      const tempPath = `${ localPath }.${ process.pid }.${ Date.now() }.${ Math.random().toString(36).slice(2) }.tmp`;
+
+      try {
+        await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(tempPath));
+        await fs.move(tempPath, localPath, { overwrite: true });
+      } catch (err) {
+        await fs.remove(tempPath).catch(() => {});
+        log.error(`Error downloading ${ filename }: ${ err.message }`);
+        throw err;
+      }
+
+      downloadedInRun.set(localPath, url);
+      savedAssets.add(publicPath);
+      if (verbose) log.log(`Downloaded ${ filename }`);
+      return publicPath;
+    })();
+
+    const entry = { url, promise: downloadPromise };
+    pendingDownloads.set(localPath, entry);
+
+    try {
+      return await downloadPromise;
+    } finally {
+      if (pendingDownloads.get(localPath) === entry) {
+        pendingDownloads.delete(localPath);
+      }
+    }
   }
 
   /**
@@ -390,6 +538,8 @@ export function createSanityLoader(config) {
           }
         }
 
+        await ensureAssetsCleared();
+
         return transform ? await transform(result) : result;
 
       } catch (error) {
@@ -405,7 +555,9 @@ export function createSanityLoader(config) {
     imageUrl: (source) => imageUrlBuilder.image(source),
     utils: {
       fixPortableText,
-      saveAsset
+      saveAsset,
+      clearAssets,
+      getSavedAssets
     },
     config: settings
   };
@@ -424,7 +576,7 @@ export function createSanityLoader(config) {
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Fri Dec 11 2026 17:22:26 GMT-0500 (Eastern Standard Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 15 2026 09:44:03 GMT-0500 (Eastern Standard Time) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

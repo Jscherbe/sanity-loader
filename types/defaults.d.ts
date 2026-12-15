@@ -14,6 +14,8 @@ export namespace defaultSanityLoaderOptions {
     export { cacheEnabled_1 as cacheEnabled };
     export { isCacheStale };
     export let invalidateCachePerCall: boolean;
+    export let clearAssetsOnStart: boolean;
+    export let preserveAssetFiles: string[];
 }
 export type SanityClient = import("@sanity/client").SanityClient;
 /**
